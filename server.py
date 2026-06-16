@@ -2,7 +2,7 @@
 Wekan MCP Server
 Model Context Protocol server for Wekan
 """
-__version__ = "0.3.5"
+__version__ = "0.3.6"
 
 import os
 import sys
@@ -517,6 +517,45 @@ def add_checklist_item(board_id: str, card_id: str, checklist_id: str, text: str
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
         return {"error": str(e)}
+
+
+@mcp.tool()
+def add_checklist_items(board_id: str, card_id: str, checklist_id: str, items: list[str]) -> dict:
+    """Add multiple items to a checklist in a single tool call.
+
+    Unlike add_checklist_item, this accepts a list of item texts and creates
+    them sequentially in one tool invocation. Use this when adding many items
+    to avoid parallel tool call contention on the MCP stdio transport.
+    """
+    _validate_id(board_id, "board_id")
+    _validate_id(card_id, "card_id")
+    _validate_id(checklist_id, "checklist_id")
+    if not isinstance(items, list) or not items:
+        return {"error": "items must be a non-empty list of strings"}
+    session = _build_session()
+    created = []
+    errors = []
+    for text in items:
+        if not text.strip():
+            errors.append({"text": text, "error": "empty text"})
+            continue
+        try:
+            item = _http_post(
+                session,
+                f"{WEKAN_URL}/api/boards/{board_id}/cards/{card_id}/checklists/{checklist_id}/items",
+                json={"title": text},
+            )
+            if isinstance(item, dict):
+                created.append({"id": item.get("_id"), "title": text})
+            else:
+                errors.append({"text": text, "error": "unexpected response"})
+        except requests.exceptions.HTTPError as e:
+            errors.append({"text": text, "error": f"HTTP {e.response.status_code}"})
+        except requests.exceptions.ConnectionError as e:
+            errors.append({"text": text, "error": f"Connection failed: {e}"})
+        except Exception as e:
+            errors.append({"text": text, "error": str(e)})
+    return {"created": len(created), "items": created, "errors": errors}
 
 
 @mcp.tool()

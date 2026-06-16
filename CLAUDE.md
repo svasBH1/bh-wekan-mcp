@@ -2,7 +2,7 @@
 
 ## Project Info
 
-- **Version:** 0.3.5
+- **Version:** 0.3.6
 - **Target Wekan:** v7.60.0 (developed and tested against this version; other Wekan versions may have API differences)
 - **Status:** Active development
 
@@ -108,7 +108,7 @@ nano /opt/wekan-mcp/.env
 
 | Tool | Parameters | Notes |
 |------|------------|-------|
-| `get_mcp_version` | — | Returns MCP server version (v0.3.5) |
+| `get_mcp_version` | — | Returns MCP server version (v0.3.6) |
 | `get_wekan_version` | — | Returns Wekan version (scrapes /information or falls back to WEKAN_VERSION env) |
 | `get_allowed_colors` | — | Returns 25 valid card colors (Wekan v7.60.0 ALLOWED_COLORS) |
 | `test_connection` | — | Tests Wekan connectivity |
@@ -139,6 +139,7 @@ nano /opt/wekan-mcp/.env
 | `get_checklist_item` | `board_id`, `card_id`, `checklist_id`, `item_id` | Returns single checklist item |
 | `add_checklist` | `board_id`, `card_id`, `title` | Creates checklist on card |
 | `add_checklist_item` | `board_id`, `card_id`, `checklist_id`, `text` | Adds item; uses `{"title": text}` per Wekan API |
+| `add_checklist_items` | `board_id`, `card_id`, `checklist_id`, `items[]` | Adds multiple items in one call (sequential, avoids stdio contention) |
 | `update_checklist_item` | `board_id`, `card_id`, `checklist_id`, `item_id`, `is_finished?`, `title?` | Updates item completion state or title; at least one required |
 | `delete_checklist_item` | `board_id`, `card_id`, `checklist_id`, `item_id` | Deletes a checklist item |
 | `delete_checklist` | `board_id`, `card_id`, `checklist_id` | Deletes entire checklist |
