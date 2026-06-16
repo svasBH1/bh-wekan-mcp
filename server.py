@@ -2,13 +2,14 @@
 Wekan MCP Server
 Model Context Protocol server for Wekan
 """
-__version__ = "0.3.4"
+__version__ = "0.3.5"
 
 import os
 import sys
 import logging
 import time
 import re
+import threading
 from typing import Optional
 from urllib.parse import urljoin
 
@@ -44,6 +45,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("wekan-mcp")
 
 mcp = FastMCP("wekan-mcp")
+
+# Limit concurrent HTTP requests to 3. Beyond N parallel tool calls, the
+# additional calls wait here instead of overwhelming the Wekan API or
+# corrupting the MCP stdio transport with interleaved responses.
+_http_semaphore = threading.Semaphore(3)
 
 
 @mcp.tool()
@@ -107,7 +113,8 @@ def _get_headers() -> dict:
 
 def _http_get(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
     """GET with raise_for_status. Returns parsed JSON, None on empty response."""
-    resp = session.get(url, headers=_get_headers(), timeout=60, **kwargs)
+    with _http_semaphore:
+        resp = session.get(url, headers=_get_headers(), timeout=60, **kwargs)
     resp.raise_for_status()
     if resp.status_code == 204 or not resp.text:
         return None
@@ -116,7 +123,8 @@ def _http_get(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
 
 def _http_post(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
     """POST with raise_for_status. Returns parsed JSON, None on empty response."""
-    resp = session.post(url, headers=_get_headers(), timeout=60, **kwargs)
+    with _http_semaphore:
+        resp = session.post(url, headers=_get_headers(), timeout=60, **kwargs)
     resp.raise_for_status()
     if resp.status_code == 204 or not resp.text:
         return None
@@ -125,7 +133,8 @@ def _http_post(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
 
 def _http_put(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
     """PUT with raise_for_status. Returns parsed JSON, None on empty response."""
-    resp = session.put(url, headers=_get_headers(), timeout=60, **kwargs)
+    with _http_semaphore:
+        resp = session.put(url, headers=_get_headers(), timeout=60, **kwargs)
     resp.raise_for_status()
     if resp.status_code == 204 or not resp.text:
         return None
@@ -134,7 +143,8 @@ def _http_put(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
 
 def _http_delete(session: requests.Session, url: str, **kwargs) -> bool:
     """DELETE with raise_for_status. Returns True on 2xx."""
-    resp = session.delete(url, headers=_get_headers(), timeout=60, **kwargs)
+    with _http_semaphore:
+        resp = session.delete(url, headers=_get_headers(), timeout=60, **kwargs)
     return 200 <= resp.status_code < 300
 
 

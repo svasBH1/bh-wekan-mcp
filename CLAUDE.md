@@ -2,7 +2,7 @@
 
 ## Project Info
 
-- **Version:** 0.3.4
+- **Version:** 0.3.5
 - **Target Wekan:** v7.60.0 (developed and tested against this version; other Wekan versions may have API differences)
 - **Status:** Active development
 
@@ -108,7 +108,7 @@ nano /opt/wekan-mcp/.env
 
 | Tool | Parameters | Notes |
 |------|------------|-------|
-| `get_mcp_version` | — | Returns MCP server version (v0.3.4) |
+| `get_mcp_version` | — | Returns MCP server version (v0.3.5) |
 | `get_wekan_version` | — | Returns Wekan version (scrapes /information or falls back to WEKAN_VERSION env) |
 | `get_allowed_colors` | — | Returns 25 valid card colors (Wekan v7.60.0 ALLOWED_COLORS) |
 | `test_connection` | — | Tests Wekan connectivity |
