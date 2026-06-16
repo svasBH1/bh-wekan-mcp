@@ -2,7 +2,7 @@
 Wekan MCP Server
 Model Context Protocol server for Wekan
 """
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 
 import os
 import sys
@@ -60,7 +60,7 @@ def get_wekan_version() -> dict:
         resp = session.get(
             f"{WEKAN_URL}/information",
             headers=_get_headers(),
-            timeout=10,
+            timeout=60,
             allow_redirects=True,
         )
         html = resp.text
@@ -77,13 +77,19 @@ def get_wekan_version() -> dict:
 # ---------------------------------------------------------------------------
 
 def _build_session() -> requests.Session:
-    """Create a requests.Session with connection pooling and retry logic."""
+    """Create a requests.Session with connection pooling and retry logic.
+    
+    Retries are limited to GET only — mutating operations (POST/PUT/DELETE)
+    must not be retried on timeout to avoid creating duplicate resources
+    (checklist items, cards, etc.). Timeout is generous (60s) because some
+    Wekan cards with many checklists are slow to respond.
+    """
     session = requests.Session()
     retry = Retry(
         total=3,
         backoff_factor=0.5,
         status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET", "POST", "PUT", "DELETE"],
+        allowed_methods=["GET"],
     )
     adapter = HTTPAdapter(max_retries=retry)
     session.mount("https://", adapter)
@@ -101,7 +107,7 @@ def _get_headers() -> dict:
 
 def _http_get(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
     """GET with raise_for_status. Returns parsed JSON, None on empty response."""
-    resp = session.get(url, headers=_get_headers(), timeout=10, **kwargs)
+    resp = session.get(url, headers=_get_headers(), timeout=60, **kwargs)
     resp.raise_for_status()
     if resp.status_code == 204 or not resp.text:
         return None
@@ -110,7 +116,7 @@ def _http_get(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
 
 def _http_post(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
     """POST with raise_for_status. Returns parsed JSON, None on empty response."""
-    resp = session.post(url, headers=_get_headers(), timeout=10, **kwargs)
+    resp = session.post(url, headers=_get_headers(), timeout=60, **kwargs)
     resp.raise_for_status()
     if resp.status_code == 204 or not resp.text:
         return None
@@ -119,7 +125,7 @@ def _http_post(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
 
 def _http_put(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
     """PUT with raise_for_status. Returns parsed JSON, None on empty response."""
-    resp = session.put(url, headers=_get_headers(), timeout=10, **kwargs)
+    resp = session.put(url, headers=_get_headers(), timeout=60, **kwargs)
     resp.raise_for_status()
     if resp.status_code == 204 or not resp.text:
         return None
@@ -128,7 +134,7 @@ def _http_put(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
 
 def _http_delete(session: requests.Session, url: str, **kwargs) -> bool:
     """DELETE with raise_for_status. Returns True on 2xx."""
-    resp = session.delete(url, headers=_get_headers(), timeout=10, **kwargs)
+    resp = session.delete(url, headers=_get_headers(), timeout=60, **kwargs)
     return 200 <= resp.status_code < 300
 
 
