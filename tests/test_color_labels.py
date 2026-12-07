@@ -4,7 +4,8 @@ Unit tests for wekan-mcp v0.1.2 card color and label tools.
 Run: python -m pytest tests/test_color_labels.py -v
 Or:  python -m unittest discover tests -v
 
-For live API tests, set WEKAN_API_TOKEN in .env and run with:
+For live API tests, set WEKAN_API_TOKEN and the WEKAN_TEST_* IDs in .env
+(see .env.example) and run with:
     pytest tests/test_color_labels.py -v --live
 
 These tests use mocking by default. The mock tests verify the correct HTTP
@@ -316,17 +317,26 @@ class TestColorLabelsLive(unittest.TestCase):
     """Integration tests against live Wekan instance.
 
     Run: pytest tests/test_color_labels.py -v --live
-    Requires: WEKAN_API_TOKEN in .env
+    Requires: WEKAN_API_TOKEN, WEKAN_TEST_BOARD_ID, WEKAN_TEST_LIST_ID and
+    WEKAN_TEST_CARD_ID in .env. The tests change the card's color and add a
+    label to the board, so point them at a scratch board.
     """
-
-    BOARD_ID = "tMDX8jc8L75Wr9PsJ"
-    LIST_ID = "wmBJuc4EW48HGGfgt"
-    CARD_ID = "gk5dGLfk3rdHwWX8N"
 
     @classmethod
     def setUpClass(cls):
         from dotenv import load_dotenv
         load_dotenv()
+        ids = {
+            "WEKAN_TEST_BOARD_ID": os.getenv("WEKAN_TEST_BOARD_ID", ""),
+            "WEKAN_TEST_LIST_ID": os.getenv("WEKAN_TEST_LIST_ID", ""),
+            "WEKAN_TEST_CARD_ID": os.getenv("WEKAN_TEST_CARD_ID", ""),
+        }
+        missing = [name for name, value in ids.items() if not value]
+        if missing:
+            raise unittest.SkipTest(f"Set {', '.join(missing)} in .env")
+        cls.BOARD_ID = ids["WEKAN_TEST_BOARD_ID"]
+        cls.LIST_ID = ids["WEKAN_TEST_LIST_ID"]
+        cls.CARD_ID = ids["WEKAN_TEST_CARD_ID"]
 
     def test_get_allowed_colors(self):
         from server import get_allowed_colors, ALLOWED_COLORS
