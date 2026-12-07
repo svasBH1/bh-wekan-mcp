@@ -78,6 +78,14 @@ cd /opt/wekan-mcp
 python3 setup_wekan.py --validate
 ```
 
+### Security
+
+- Never commit `.env`; it holds the API token. `.gitignore` excludes it
+- Give the server its own Wekan service account with only the access it needs
+- Point `WEKAN_URL` at HTTPS only; the login call sends the password in the request body
+- Restrict the file: `chmod 600 .env`
+- If a token is exposed, issue a new one with `POST /users/login` and update `.env`
+
 ---
 
 ## MCP Tools
@@ -113,6 +121,16 @@ python3 setup_wekan.py --validate
 | `add_board_label` | `board_id`, `name`, `color` | Add label to board |
 | `add_card_label` | `board_id`, `list_id`, `card_id`, `label_id` | Add label to card |
 | `remove_card_label` | `board_id`, `list_id`, `card_id`, `label_id` | Remove label from card |
+
+---
+
+## Known Issues (Wekan v7.60)
+
+- **Activity entries show the wrong name.** Wekan's web UI labels every activity entry with
+  the name of whoever is viewing the board, and notification emails show "undefined". The
+  activity records store the correct `userId`; only the display is wrong (upstream Wekan bug)
+- **Checklist titles cannot be renamed** through this server; delete and recreate the checklist
+- **WIP limits are read-only**: `get_list_wip_limit` reads them; set them in the Wekan UI
 
 ---
 
