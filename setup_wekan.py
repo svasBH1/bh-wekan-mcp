@@ -5,19 +5,41 @@ Wekan MCP Credential Helper
 Interactive tool to obtain and validate API credentials for the Wekan MCP server.
 
 Usage:
-    python setup_wekan.py              # Interactive credential capture
+    python setup_wekan.py              # Interactive credential capture (Wekan password account)
+    python setup_wekan.py --ldap       # Interactive credential capture (LDAP account)
     python setup_wekan.py --validate   # Check current .env credentials
     python setup_wekan.py --config /opt/wekan-mcp/.env  # specify config path
 """
 import argparse
+import datetime
 import getpass
+import json
 import os
 import sys
 import requests
 
+try:
+    import websocket  # websocket-client, needed only for --ldap
+except ImportError:  # pragma: no cover - reported at use
+    websocket = None
+
+
+def _format_expiry(value):
+    """Turn a tokenExpires value (ISO string or EJSON {"$date": ms}) into readable text."""
+    if isinstance(value, dict) and "$date" in value:
+        stamp = datetime.datetime.fromtimestamp(value["$date"] / 1000, tz=datetime.timezone.utc)
+        return stamp.strftime("%Y-%m-%d %H:%M UTC")
+    if isinstance(value, str) and value:
+        return value
+    return "unknown"
+
 
 def login(url, username, password):
-    """Authenticate via POST /users/login and return token + user_id."""
+    """Authenticate a Wekan password account via POST /users/login.
+
+    Returns (token, user_id, expiry). This endpoint checks only Wekan's own password
+    store, so it fails for accounts that sign in through LDAP: use login_ldap() for those.
+    """
     response = requests.post(
         f"{url}/users/login",
         json={"username": username, "password": password},
@@ -25,8 +47,76 @@ def login(url, username, password):
     )
     if response.status_code == 200:
         data = response.json()
-        return data.get("token"), data.get("id")
-    return None, None
+        return data.get("token"), data.get("id"), _format_expiry(data.get("tokenExpires"))
+    return None, None, None
+
+
+def _ddp_url(url):
+    """Map the Wekan URL to its Meteor DDP websocket endpoint."""
+    base = url.rstrip("/")
+    if base.startswith("https://"):
+        return "wss://" + base[len("https://"):] + "/websocket"
+    if base.startswith("http://"):
+        return "ws://" + base[len("http://"):] + "/websocket"
+    raise ValueError("Wekan URL must start with https:// or http://")
+
+
+def _ddp_wait(ws, match):
+    """Read DDP messages until one satisfies match(); answer server pings on the way."""
+    while True:
+        message = json.loads(ws.recv())
+        kind = message.get("msg")
+        if kind == "ping":
+            pong = {"msg": "pong"}
+            if "id" in message:
+                pong["id"] = message["id"]
+            ws.send(json.dumps(pong))
+            continue
+        if kind == "failed":
+            raise RuntimeError(f"DDP connect refused; server supports version {message.get('version')}")
+        if match(message):
+            return message
+
+
+def login_ldap(url, username, password, timeout=15):
+    """Authenticate an LDAP account through Meteor's DDP login method.
+
+    The Wekan web client signs LDAP users in by calling the DDP method 'login' with
+    {ldap: true, username, ldapPass, ldapOptions}. The result carries the same resume
+    token that the REST API accepts as a Bearer token. Returns (token, user_id, expiry).
+    """
+    if websocket is None:
+        print("Error: LDAP login needs the websocket-client package: pip install -r requirements.txt")
+        sys.exit(1)
+
+    try:
+        ws = websocket.create_connection(_ddp_url(url), timeout=timeout)
+    except Exception as exc:  # network, TLS or handshake failure
+        print(f"LDAP login failed: cannot open {_ddp_url(url)}: {exc}")
+        return None, None, None
+
+    try:
+        ws.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
+        _ddp_wait(ws, lambda m: m.get("msg") == "connected")
+        ws.send(json.dumps({
+            "msg": "method",
+            "method": "login",
+            "id": "1",
+            "params": [{"ldap": True, "username": username, "ldapPass": password, "ldapOptions": {}}],
+        }))
+        reply = _ddp_wait(ws, lambda m: m.get("msg") == "result" and m.get("id") == "1")
+    except Exception as exc:  # timeout, closed socket, refused protocol
+        print(f"LDAP login failed: {exc}")
+        return None, None, None
+    finally:
+        ws.close()
+
+    result = reply.get("result")
+    if not result or not result.get("token"):
+        error = reply.get("error") or {}
+        print(f"LDAP login failed: {error.get('reason') or error.get('error') or 'no token returned'}")
+        return None, None, None
+    return result["token"], result.get("id"), _format_expiry(result.get("tokenExpires"))
 
 
 def write_env(config_path, url, token, user_id):
@@ -34,7 +124,7 @@ def write_env(config_path, url, token, user_id):
     content = (
         f"# Wekan MCP Configuration\n"
         f"# Generated by setup_wekan.py\n"
-        f"# To refresh: python setup_wekan.py\n\n"
+        f"# To refresh: python setup_wekan.py (add --ldap for an LDAP account)\n\n"
         f"WEKAN_URL={url}\n"
         f"WEKAN_API_TOKEN={token}\n"
         f"WEKAN_USER_ID={user_id}\n"
@@ -44,10 +134,10 @@ def write_env(config_path, url, token, user_id):
     print(f".env written to {os.path.abspath(config_path)}")
 
 
-def interactive():
+def interactive(config_path, use_ldap=False):
     """Prompt for credentials and write .env."""
     print("=== Wekan MCP Credential Capture ===\n")
-    url = input("Wekan URL (e.g., https://wekan.example.com): ").strip()
+    url = input("Wekan URL (e.g., https://wekan.example.com): ").strip().rstrip("/")
     if not url:
         print("Error: URL is required.")
         sys.exit(1)
@@ -58,18 +148,25 @@ def interactive():
         sys.exit(1)
 
     # Issue #13: mask password input
-    password = getpass.getpass("Password: ")
+    password = getpass.getpass("LDAP password: " if use_ldap else "Password: ")
     if not password:
         print("Error: Password is required.")
         sys.exit(1)
 
-    print("\nAuthenticating...")
-    token, user_id = login(url, username, password)
+    print("\nAuthenticating" + (" through LDAP..." if use_ldap else "..."))
+    if use_ldap:
+        token, user_id, expiry = login_ldap(url, username, password)
+    else:
+        token, user_id, expiry = login(url, username, password)
+
     if token:
         print(f"Success! User ID: {user_id}")
-        write_env(".env", url, token, user_id)
+        print(f"Token expires: {expiry}. Run this script again before then.")
+        write_env(config_path, url, token, user_id)
     else:
         print("Authentication failed. Check your credentials and URL.")
+        if not use_ldap:
+            print("If this account signs in through LDAP, run again with --ldap.")
         sys.exit(1)
 
 
@@ -105,6 +202,8 @@ def validate(config_path):
         user = resp.json()
         print(f"Valid! Logged in as: {user.get('username', 'unknown')}")
         print(f"Email: {user.get('email', 'N/A')}")
+        if user.get("_id") and user.get("_id") != user_id:
+            print(f"Warning: WEKAN_USER_ID ({user_id}) is not the token's user ({user.get('_id')}).")
     else:
         print(f"Invalid: HTTP {resp.status_code}")
         sys.exit(1)
@@ -113,10 +212,11 @@ def validate(config_path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Wekan MCP Credential Helper")
     parser.add_argument("--validate", action="store_true", help="Validate current .env credentials")
+    parser.add_argument("--ldap", action="store_true", help="Sign in an LDAP account (DDP login) instead of a Wekan password account")
     parser.add_argument("--config", default=".env", help="Path to .env config file (default: .env)")
     args = parser.parse_args()
 
     if args.validate:
         validate(args.config)
     else:
-        interactive()
+        interactive(args.config, use_ldap=args.ldap)

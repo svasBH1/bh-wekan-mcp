@@ -2,7 +2,7 @@
 Wekan MCP Server
 Model Context Protocol server for Wekan
 """
-__version__ = "0.3.6"
+__version__ = "0.3.7"
 
 import os
 import sys

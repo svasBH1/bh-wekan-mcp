@@ -59,7 +59,7 @@ WEKAN_USER_ID=your_user_id_here
 ```
 
 - `WEKAN_URL` — Wekan instance URL
-- `WEKAN_API_TOKEN` — Bearer token from `POST /users/login`
+- `WEKAN_API_TOKEN` — Bearer token from `POST /users/login` (Wekan password accounts) or the DDP login (LDAP accounts, `setup_wekan.py --ldap`)
 - `WEKAN_USER_ID` — Service account user ID (required for card/comment authorship)
 
 ### Generating Credentials
@@ -70,6 +70,15 @@ For interactive token capture:
 cd /opt/wekan-mcp
 python3 setup_wekan.py
 ```
+
+For an account that signs in through LDAP, add `--ldap`. Wekan's `POST /users/login` checks only Wekan's own passwords, so it rejects LDAP accounts. With `--ldap` the script signs in the way the web client does, through the Meteor DDP `login` method on the `/websocket` endpoint, and writes the returned token to `.env`:
+
+```bash
+cd /opt/wekan-mcp
+venv/bin/python setup_wekan.py --ldap
+```
+
+Either way, the script prints when the token expires (Wekan's `accounts-common-login-expiration-in-days`, default 90). Run it again before then.
 
 ### Verify Credentials
 
