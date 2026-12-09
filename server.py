@@ -263,12 +263,18 @@ def get_board(board_id: str) -> dict:
     try:
         board = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}")
         if isinstance(board, dict):
-            return {
+            result = {
                 "id": board.get("_id"),
                 "title": board.get("title"),
                 "description": board.get("description"),
                 "permission": board.get("permission"),
+                "archived": bool(board.get("archived")),
             }
+            if result["archived"]:
+                # Archived boards are retired, not in use; list_boards leaves them out.
+                result["archivedAt"] = board.get("archivedAt") or ""
+                result["note"] = "ARCHIVED: this board is retired and not in active use."
+            return result
         return {"error": "Unexpected response from Wekan API"}
     except requests.exceptions.HTTPError as e:
         return {"error": f"HTTP {e.response.status_code}"}
@@ -369,6 +375,7 @@ def get_card(board_id: str, list_id: str, card_id: str) -> dict:
                 "color": card.get("color") or "",
                 "labelIds": card.get("labelIds") or [],
                 "labels": card.get("labels") or [],
+                "archived": bool(card.get("archived")),
             }
         return {"error": "Unexpected response from Wekan API"}
     except requests.exceptions.HTTPError as e:
