@@ -377,7 +377,7 @@ def get_card(board_id: str, list_id: str, card_id: str) -> dict:
                 "labels": card.get("labels") or [],
                 "archived": bool(card.get("archived")),
             }
-        return {"error": "Unexpected response from Wekan API"}
+        return {"error": "Card not found, or archived (Wekan returns only cards that are not archived)"}
     except requests.exceptions.HTTPError as e:
         return {"error": f"HTTP {e.response.status_code}"}
     except requests.exceptions.ConnectionError as e:
@@ -664,17 +664,75 @@ def update_card(board_id: str, list_id: str, card_id: str, title: str = "", desc
         return {"error": str(e)}
 
 
+def _set_card_archived(board_id: str, list_id: str, card_id: str, archived: bool) -> dict:
+    """Archive or restore a card through the card update endpoint."""
+    session = _build_session()
+    # Wekan tests `if (req.body.archive)`, so the value must be the string "true"/"false".
+    _http_put(
+        session,
+        f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}",
+        json={"archive": "true" if archived else "false"},
+    )
+    return {"id": card_id, "archived": archived}
+
+
 @mcp.tool()
-def delete_card(board_id: str, list_id: str, card_id: str) -> bool:
-    """Delete a card."""
+def archive_card(board_id: str, list_id: str, card_id: str) -> dict:
+    """Archive a card. Reversible: restore_card brings it back, as does Wekan's Archive view.
+
+    Archive is the normal way to take a card off the board. A card must be archived
+    before delete_card will remove it.
+    """
+    _validate_id(board_id, "board_id")
+    _validate_id(list_id, "list_id")
+    _validate_id(card_id, "card_id")
+    try:
+        return _set_card_archived(board_id, list_id, card_id, True)
+    except requests.exceptions.HTTPError as e:
+        return {"error": f"HTTP {e.response.status_code}"}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@mcp.tool()
+def restore_card(board_id: str, list_id: str, card_id: str) -> dict:
+    """Restore an archived card to its list."""
+    _validate_id(board_id, "board_id")
+    _validate_id(list_id, "list_id")
+    _validate_id(card_id, "card_id")
+    try:
+        return _set_card_archived(board_id, list_id, card_id, False)
+    except requests.exceptions.HTTPError as e:
+        return {"error": f"HTTP {e.response.status_code}"}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@mcp.tool()
+def delete_card(board_id: str, list_id: str, card_id: str) -> dict:
+    """Permanently delete an ARCHIVED card, with its comments, checklists and attachments.
+
+    Deletion cannot be undone. Only for a card created by mistake: call archive_card
+    first. A card that is not archived is refused.
+    """
     _validate_id(board_id, "board_id")
     _validate_id(list_id, "list_id")
     _validate_id(card_id, "card_id")
     session = _build_session()
     try:
-        return _http_delete(session, f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}")
-    except Exception:
-        return False
+        # Wekan's single-card GET returns only cards that are not archived.
+        live = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}")
+        if isinstance(live, dict) and live.get("_id"):
+            return {
+                "deleted": False,
+                "error": "Card is not archived. Call archive_card first; delete_card only removes archived cards.",
+            }
+        deleted = _http_delete(session, f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}")
+        return {"deleted": deleted, "id": card_id}
+    except requests.exceptions.HTTPError as e:
+        return {"deleted": False, "error": f"HTTP {e.response.status_code}"}
+    except Exception as e:
+        return {"deleted": False, "error": str(e)}
 
 
 @mcp.tool()

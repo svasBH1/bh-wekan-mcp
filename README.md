@@ -109,7 +109,9 @@ python3 setup_wekan.py --validate
 | `get_card` | `board_id`, `list_id`, `card_id` | Get full card details |
 | `add_card` | `board_id`, `list_id`, `title`, `description?` | Add a new card |
 | `update_card` | `board_id`, `list_id`, `card_id`, `title?`, `description?`, `color?` | Update card |
-| `delete_card` | `board_id`, `list_id`, `card_id` | Delete a card |
+| `archive_card` | `board_id`, `list_id`, `card_id` | Archive a card (reversible) |
+| `restore_card` | `board_id`, `list_id`, `card_id` | Restore an archived card |
+| `delete_card` | `board_id`, `list_id`, `card_id` | Permanently delete an archived card; refuses a card that is not archived |
 | `move_card` | `board_id`, `from_list_id`, `to_list_id`, `card_id`, `position?` | Move card |
 | `create_list` | `board_id`, `title` | Create a new list |
 | `search_cards` | `board_id`, `query` | Search cards by title/description |
