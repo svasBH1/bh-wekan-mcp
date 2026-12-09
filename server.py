@@ -205,15 +205,8 @@ def test_connection() -> str:
     """Test connectivity to Wekan and return status."""
     session = _build_session()
     try:
-        data = _http_get(session, f"{WEKAN_URL}/api/boards")
-        if isinstance(data, list):
-            return f"Connected. Access to {len(data)} boards."
-        # Non-admin users get 403 on /api/boards — verify via /api/user
-        data = _http_get(session, f"{WEKAN_URL}/api/user")
-        if isinstance(data, dict):
-            active_boards = [b for b in data.get("boards", []) if b.get("isActive")]
-            return f"Connected. Access to {len(active_boards)} board(s)."
-        return "Error: Unexpected response from Wekan API"
+        boards = _member_boards(session)
+        return f"Connected. Access to {len(boards)} board(s)."
     except requests.exceptions.HTTPError as e:
         return f"HTTP error: {e.response.status_code}"
     except requests.exceptions.ConnectionError as e:
@@ -222,30 +215,38 @@ def test_connection() -> str:
         return f"Connection failed: {e}"
 
 
+def _member_boards(session) -> list[dict]:
+    """Non-archived boards the configured user is a member of.
+
+    GET /api/boards is not a list of accessible boards: Wekan returns only public
+    boards to an admin and an error object to everyone else. GET
+    /api/users/:userId/boards returns the user's own boards for admins and
+    non-admins alike, so it is used first; /api/user is the fallback.
+    """
+    if USER_ID:
+        data = _http_get(session, f"{WEKAN_URL}/api/users/{USER_ID}/boards")
+        if isinstance(data, list):
+            return [{"id": b.get("_id"), "title": b.get("title")} for b in data]
+    data = _http_get(session, f"{WEKAN_URL}/api/user")
+    result = []
+    if isinstance(data, dict):
+        for b in data.get("boards", []):
+            if b.get("isActive"):
+                board_id = b.get("boardId")
+                try:
+                    board_data = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}")
+                    result.append({"id": board_id, "title": board_data.get("title", "")})
+                except Exception:
+                    result.append({"id": board_id, "title": ""})
+    return result
+
+
 @mcp.tool()
 def list_boards() -> list[dict]:
     """List all accessible boards."""
     session = _build_session()
     try:
-        data = _http_get(session, f"{WEKAN_URL}/api/boards")
-        if isinstance(data, list):
-            return [{"id": b.get("_id"), "title": b.get("title")} for b in data]
-        # Non-admin users get 403 on /api/boards — fall back to /api/user
-        data = _http_get(session, f"{WEKAN_URL}/api/user")
-        if isinstance(data, dict):
-            user_boards = data.get("boards", [])
-            if user_boards:
-                result = []
-                for b in user_boards:
-                    if b.get("isActive"):
-                        board_id = b.get("boardId")
-                        try:
-                            board_data = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}")
-                            result.append({"id": board_id, "title": board_data.get("title", "")})
-                        except Exception:
-                            result.append({"id": board_id, "title": ""})
-                return result
-        return []
+        return _member_boards(session)
     except requests.exceptions.HTTPError as e:
         return [{"error": f"HTTP {e.response.status_code}"}]
     except requests.exceptions.ConnectionError as e:
