@@ -2,7 +2,7 @@
 Wekan MCP Server
 Model Context Protocol server for Wekan
 """
-__version__ = "0.3.7"
+__version__ = "0.3.8"
 
 import os
 import sys
@@ -142,10 +142,11 @@ def _http_put(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
 
 
 def _http_delete(session: requests.Session, url: str, **kwargs) -> bool:
-    """DELETE with raise_for_status. Returns True on 2xx."""
+    """DELETE with raise_for_status. Returns True on 2xx; raises HTTPError otherwise."""
     with _http_semaphore:
         resp = session.delete(url, headers=_get_headers(), timeout=60, **kwargs)
-    return 200 <= resp.status_code < 300
+    resp.raise_for_status()
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -719,6 +720,7 @@ def delete_card(board_id: str, list_id: str, card_id: str) -> dict:
     _validate_id(list_id, "list_id")
     _validate_id(card_id, "card_id")
     session = _build_session()
+    removed = {"checklist_items": 0, "checklists": 0, "comments": 0}
     try:
         # Wekan's single-card GET returns only cards that are not archived.
         live = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}")
@@ -727,12 +729,32 @@ def delete_card(board_id: str, list_id: str, card_id: str) -> dict:
                 "deleted": False,
                 "error": "Card is not archived. Call archive_card first; delete_card only removes archived cards.",
             }
-        deleted = _http_delete(session, f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}")
-        return {"deleted": deleted, "id": card_id}
+        # Wekan 7.60's card DELETE removes the card first, then its children; each child's
+        # remove hook looks the card up, finds nothing and throws, which leaves the children
+        # orphaned. Remove checklist items, checklists and comments while the card still exists.
+        base = f"{WEKAN_URL}/api/boards/{board_id}/cards/{card_id}"
+        for checklist in _http_get(session, f"{base}/checklists") or []:
+            checklist_id = checklist.get("_id")
+            items = checklist.get("items") or _get_checklist_items(board_id, card_id, checklist_id, session)
+            for item in items:
+                item_id = item.get("_id") or item.get("id")
+                _http_delete(session, f"{base}/checklists/{checklist_id}/items/{item_id}")
+                removed["checklist_items"] += 1
+            _http_delete(session, f"{base}/checklists/{checklist_id}")
+            removed["checklists"] += 1
+        for comment in _http_get(session, f"{base}/comments") or []:
+            _http_delete(session, f"{base}/comments/{comment.get('_id')}")
+            removed["comments"] += 1
+        _http_delete(session, f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}")
+        return {"deleted": True, "id": card_id, "removed": removed}
     except requests.exceptions.HTTPError as e:
-        return {"deleted": False, "error": f"HTTP {e.response.status_code}"}
+        return {
+            "deleted": False,
+            "error": f"HTTP {e.response.status_code} from {e.request.method} {e.request.url}: {e.response.text[:200]}",
+            "removed_before_error": removed,
+        }
     except Exception as e:
-        return {"deleted": False, "error": str(e)}
+        return {"deleted": False, "error": str(e), "removed_before_error": removed}
 
 
 @mcp.tool()
