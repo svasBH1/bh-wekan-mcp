@@ -111,42 +111,137 @@ def _get_headers() -> dict:
 # Shared HTTP helpers (Issue #2, #7)
 # ---------------------------------------------------------------------------
 
-def _http_get(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
+def _headers(extra_headers: Optional[dict] = None) -> dict:
+    headers = _get_headers()
+    if extra_headers:
+        headers.update(extra_headers)
+    return headers
+
+
+def _http_get(session: requests.Session, url: str, extra_headers: Optional[dict] = None, **kwargs) -> Optional[dict]:
     """GET with raise_for_status. Returns parsed JSON, None on empty response."""
     with _http_semaphore:
-        resp = session.get(url, headers=_get_headers(), timeout=60, **kwargs)
+        resp = session.get(url, headers=_headers(extra_headers), timeout=60, **kwargs)
     resp.raise_for_status()
     if resp.status_code == 204 or not resp.text:
         return None
     return resp.json()
 
 
-def _http_post(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
+def _http_post(session: requests.Session, url: str, extra_headers: Optional[dict] = None, **kwargs) -> Optional[dict]:
     """POST with raise_for_status. Returns parsed JSON, None on empty response."""
     with _http_semaphore:
-        resp = session.post(url, headers=_get_headers(), timeout=60, **kwargs)
+        resp = session.post(url, headers=_headers(extra_headers), timeout=60, **kwargs)
     resp.raise_for_status()
     if resp.status_code == 204 or not resp.text:
         return None
     return resp.json()
 
 
-def _http_put(session: requests.Session, url: str, **kwargs) -> Optional[dict]:
+def _http_put(session: requests.Session, url: str, extra_headers: Optional[dict] = None, **kwargs) -> Optional[dict]:
     """PUT with raise_for_status. Returns parsed JSON, None on empty response."""
     with _http_semaphore:
-        resp = session.put(url, headers=_get_headers(), timeout=60, **kwargs)
+        resp = session.put(url, headers=_headers(extra_headers), timeout=60, **kwargs)
     resp.raise_for_status()
     if resp.status_code == 204 or not resp.text:
         return None
     return resp.json()
 
 
-def _http_delete(session: requests.Session, url: str, **kwargs) -> bool:
+def _http_delete(session: requests.Session, url: str, extra_headers: Optional[dict] = None, **kwargs) -> bool:
     """DELETE with raise_for_status. Returns True on 2xx; raises HTTPError otherwise."""
     with _http_semaphore:
-        resp = session.delete(url, headers=_get_headers(), timeout=60, **kwargs)
+        resp = session.delete(url, headers=_headers(extra_headers), timeout=60, **kwargs)
     resp.raise_for_status()
     return True
+
+
+def _http_error(e: requests.exceptions.HTTPError) -> str:
+    """'HTTP <status>', plus the reason when Wekan sends one as {"error": ...} or {"message": ...}."""
+    resp = e.response
+    if resp is None:
+        return str(e)
+    detail = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            detail = body.get("error") or body.get("message") or ""
+    except ValueError:
+        pass
+    if isinstance(detail, str) and detail:
+        return f"HTTP {resp.status_code}: {detail[:200]}"
+    return f"HTTP {resp.status_code}"
+
+
+# ---------------------------------------------------------------------------
+# Card reads and writes across Wekan versions
+#
+# Behavior follows what the server returns, never a configured version:
+# - Wekan 7.60: the list-scoped card GET answers 200 with an empty body for an archived
+#   or missing card, there is no /api/cards/:id route, and reads carry no revision.
+# - Wekan 13.x: that GET answers 404 instead; /api/cards/:id returns archived cards too;
+#   every card read carries a "revision", and card PUT and the custom-field POST refuse
+#   a write without If-Match: "<revision>" (428) or with a stale one (412).
+# ---------------------------------------------------------------------------
+
+def _card_url(board_id: str, list_id: str, card_id: str) -> str:
+    return f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}"
+
+
+def _read_card(session: requests.Session, board_id: str, list_id: str, card_id: str) -> Optional[dict]:
+    """Read one card, archived or not. None when Wekan 7.60 gives an empty answer."""
+    try:
+        card = _http_get(session, _card_url(board_id, list_id, card_id))
+    except requests.exceptions.HTTPError as e:
+        if e.response is None or e.response.status_code != 404:
+            raise
+        # 13.x: archived or missing. The global read finds archived cards and raises 404
+        # for a card that does not exist.
+        card = _http_get(session, f"{WEKAN_URL}/api/cards/{card_id}")
+    return card if isinstance(card, dict) and card.get("_id") else None
+
+
+def _revision_header(card: Optional[dict]) -> dict:
+    revision = card.get("revision") if isinstance(card, dict) else None
+    return {"If-Match": f'"{revision}"'} if revision else {}
+
+
+def _card_write(session: requests.Session, board_id: str, list_id: str, card_id: str,
+                body, url: str = "", method: str = "PUT", card: Optional[dict] = None):
+    """Write to a card, with the card's revision when the server uses revisions.
+
+    body is a dict, or a function of the card read that returns the dict, for writes
+    that depend on the card's current values (labelIds). card is a read the caller
+    already made; it is used for the first attempt. A 412 means the card changed between
+    the read and the write: read it again and retry once.
+    """
+    url = url or _card_url(board_id, list_id, card_id)
+    send = _http_post if method == "POST" else _http_put
+    for attempt in (1, 2):
+        if card is None or attempt == 2:
+            card = _read_card(session, board_id, list_id, card_id)
+        payload = body(card) if callable(body) else body
+        try:
+            return send(session, url, extra_headers=_revision_header(card), json=payload)
+        except requests.exceptions.HTTPError as e:
+            if attempt == 1 and e.response is not None and e.response.status_code == 412:
+                logger.warning("Card %s changed between read and write; reading it again", card_id)
+                continue
+            raise
+
+
+def _not_board_members(session: requests.Session, board_id: str, user_ids: list) -> list:
+    """The IDs in user_ids that are not members of the board (all of them if the board read fails).
+
+    Wekan 13.x records naming a user who was never on the board as a blocked security event,
+    which can disable the account making the call, so card member and assignee writes check first.
+    """
+    if not user_ids:
+        return []
+    board = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}")
+    members = board.get("members") if isinstance(board, dict) else None
+    known = {m.get("userId") for m in members or [] if isinstance(m, dict)}
+    return [uid for uid in user_ids if uid not in known]
 
 
 # ---------------------------------------------------------------------------
@@ -249,7 +344,7 @@ def list_boards() -> list[dict]:
     try:
         return _member_boards(session)
     except requests.exceptions.HTTPError as e:
-        return [{"error": f"HTTP {e.response.status_code}"}]
+        return [{"error": _http_error(e)}]
     except requests.exceptions.ConnectionError as e:
         return [{"error": f"Connection failed: {e}"}]
     except Exception as e:
@@ -278,7 +373,7 @@ def get_board(board_id: str) -> dict:
             return result
         return {"error": "Unexpected response from Wekan API"}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -296,7 +391,7 @@ def get_lists(board_id: str) -> list[dict]:
             return [{"id": l.get("_id"), "title": l.get("title"), "boardId": l.get("boardId")} for l in lists]
         return []
     except requests.exceptions.HTTPError as e:
-        return [{"error": f"HTTP {e.response.status_code}"}]
+        return [{"error": _http_error(e)}]
     except requests.exceptions.ConnectionError as e:
         return [{"error": f"Connection failed: {e}"}]
     except Exception as e:
@@ -326,7 +421,7 @@ def get_list_wip_limit(board_id: str, list_id: str) -> dict:
             }
         return {"value": 0, "enabled": False, "soft": False}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -345,7 +440,7 @@ def get_cards(board_id: str, list_id: str) -> list[dict]:
             return [{"id": c.get("_id"), "title": c.get("title"), "listId": c.get("listId") or list_id} for c in cards]
         return []
     except requests.exceptions.HTTPError as e:
-        return [{"error": f"HTTP {e.response.status_code}"}]
+        return [{"error": _http_error(e)}]
     except requests.exceptions.ConnectionError as e:
         return [{"error": f"Connection failed: {e}"}]
     except Exception as e:
@@ -380,7 +475,7 @@ def get_card(board_id: str, list_id: str, card_id: str) -> dict:
             }
         return {"error": "Card not found, or archived (Wekan returns only cards that are not archived)"}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -407,7 +502,7 @@ def get_checklists(board_id: str, card_id: str) -> list[dict]:
             return result
         return []
     except requests.exceptions.HTTPError as e:
-        return [{"error": f"HTTP {e.response.status_code}"}]
+        return [{"error": _http_error(e)}]
     except requests.exceptions.ConnectionError as e:
         return [{"error": f"Connection failed: {e}"}]
     except Exception as e:
@@ -446,7 +541,7 @@ def get_checklist_item(board_id: str, card_id: str, checklist_id: str, item_id: 
             }
         return {"error": "Item not found"}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -472,7 +567,7 @@ def get_comment(board_id: str, card_id: str, comment_id: str) -> dict:
                     }
         return {"error": "Comment not found"}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -496,7 +591,7 @@ def add_checklist(board_id: str, card_id: str, title: str) -> dict:
             return {"id": checklist.get("_id"), "title": checklist.get("title")}
         return {"error": "Unexpected response from Wekan API"}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -521,7 +616,7 @@ def add_checklist_item(board_id: str, card_id: str, checklist_id: str, text: str
             return {"id": item.get("_id"), "title": text}
         return {"error": "Unexpected response from Wekan API"}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -559,7 +654,7 @@ def add_checklist_items(board_id: str, card_id: str, checklist_id: str, items: l
             else:
                 errors.append({"text": text, "error": "unexpected response"})
         except requests.exceptions.HTTPError as e:
-            errors.append({"text": text, "error": f"HTTP {e.response.status_code}"})
+            errors.append({"text": text, "error": _http_error(e)})
         except requests.exceptions.ConnectionError as e:
             errors.append({"text": text, "error": f"Connection failed: {e}"})
         except Exception as e:
@@ -574,12 +669,14 @@ def create_list(board_id: str, title: str) -> dict:
     _validate_nonempty(title, "title")
     session = _build_session()
     try:
-        lst = _http_post(session, f"{WEKAN_URL}/api/boards/{board_id}/lists", json={"title": title})
+        # An empty swimlaneId keeps the list on every swimlane in Wekan 13.x, which otherwise
+        # ties a new list to the board's default swimlane; 7.60 reads only the title.
+        lst = _http_post(session, f"{WEKAN_URL}/api/boards/{board_id}/lists", json={"title": title, "swimlaneId": ""})
         if isinstance(lst, dict):
             return {"id": lst.get("_id"), "title": lst.get("title")}
         return {"error": "Unexpected response from Wekan API"}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -649,16 +746,12 @@ def update_card(board_id: str, list_id: str, card_id: str, title: str = "", desc
             payload["color"] = color
         if not payload:
             return {"error": "At least one of title, description, or color must be provided"}
-        card = _http_put(
-            session,
-            f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}",
-            json=payload,
-        )
+        card = _card_write(session, board_id, list_id, card_id, payload)
         if isinstance(card, dict):
-            return {"id": card.get("_id"), "title": card.get("title")}
+            return {"id": card.get("_id"), "title": card.get("title") or title or None}
         return {"error": "Unexpected response from Wekan API"}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -668,12 +761,9 @@ def update_card(board_id: str, list_id: str, card_id: str, title: str = "", desc
 def _set_card_archived(board_id: str, list_id: str, card_id: str, archived: bool) -> dict:
     """Archive or restore a card through the card update endpoint."""
     session = _build_session()
-    # Wekan tests `if (req.body.archive)`, so the value must be the string "true"/"false".
-    _http_put(
-        session,
-        f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}",
-        json={"archive": "true" if archived else "false"},
-    )
+    # Wekan 7.60 tests `if (req.body.archive)`, so the value must be the string "true"/"false";
+    # 13.x reads the same strings. Restoring reads the archived card through _read_card.
+    _card_write(session, board_id, list_id, card_id, {"archive": "true" if archived else "false"})
     return {"id": card_id, "archived": archived}
 
 
@@ -690,7 +780,7 @@ def archive_card(board_id: str, list_id: str, card_id: str) -> dict:
     try:
         return _set_card_archived(board_id, list_id, card_id, True)
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except Exception as e:
         return {"error": str(e)}
 
@@ -704,7 +794,7 @@ def restore_card(board_id: str, list_id: str, card_id: str) -> dict:
     try:
         return _set_card_archived(board_id, list_id, card_id, False)
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except Exception as e:
         return {"error": str(e)}
 
@@ -722,16 +812,29 @@ def delete_card(board_id: str, list_id: str, card_id: str) -> dict:
     session = _build_session()
     removed = {"checklist_items": 0, "checklists": 0, "comments": 0}
     try:
-        # Wekan's single-card GET returns only cards that are not archived.
-        live = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}")
-        if isinstance(live, dict) and live.get("_id"):
+        card = _read_card(session, board_id, list_id, card_id)
+        if card is not None and not card.get("archived"):
             return {
                 "deleted": False,
                 "error": "Card is not archived. Call archive_card first; delete_card only removes archived cards.",
             }
-        # Wekan 7.60's card DELETE removes the card first, then its children; each child's
-        # remove hook looks the card up, finds nothing and throws, which leaves the children
-        # orphaned. Remove checklist items, checklists and comments while the card still exists.
+        if card is not None:
+            # Wekan 13.x: the archived card came from the global read. Its DELETE removes the
+            # card, then its checklists, checklist items, comments and attachments. A DELETE
+            # naming another board or list is refused and recorded as a security event that
+            # can disable the account, so check the card's own board and list first.
+            if card.get("boardId", board_id) != board_id or card.get("listId", list_id) != list_id:
+                return {
+                    "deleted": False,
+                    "error": f"Card {card_id} is on board {card.get('boardId')}, list {card.get('listId')}, "
+                             f"not board {board_id}, list {list_id}; nothing was deleted",
+                }
+            _http_delete(session, _card_url(board_id, list_id, card_id))
+            return {"deleted": True, "id": card_id, "removed": "checklists, comments and attachments, by Wekan with the card"}
+        # Wekan 7.60 (empty read for an archived card): its card DELETE removes the card first,
+        # then its children; each child's remove hook looks the card up, finds nothing and
+        # throws, which leaves the children orphaned. Remove checklist items, checklists and
+        # comments while the card still exists.
         base = f"{WEKAN_URL}/api/boards/{board_id}/cards/{card_id}"
         for checklist in _http_get(session, f"{base}/checklists") or []:
             checklist_id = checklist.get("_id")
@@ -780,16 +883,20 @@ def move_card(board_id: str, from_list_id: str, to_list_id: str, card_id: str, p
         sort_value = 0
     
     try:
-        card = _http_put(
-            session,
-            f"{WEKAN_URL}/api/boards/{board_id}/lists/{from_list_id}/cards/{card_id}",
-            json={"listId": to_list_id, "sort": sort_value},
-        )
+        written = _card_write(session, board_id, from_list_id, card_id, {"listId": to_list_id, "sort": sort_value})
+        card = _read_card(session, board_id, to_list_id, card_id)
+        # Wekan 13.x puts every moved card at the top of its new list and ignores the sort
+        # sent with the move; 7.60 honors it. Set the position in a second write when needed.
+        if position != "top" and isinstance(card, dict) and card.get("sort") != sort_value:
+            logger.warning("Wekan placed moved card %s at sort %s; setting %s", card_id, card.get("sort"), sort_value)
+            _card_write(session, board_id, to_list_id, card_id, {"sort": sort_value}, card=card)
+            card = _read_card(session, board_id, to_list_id, card_id)
+        card = card if isinstance(card, dict) else written
         if isinstance(card, dict):
             return {"id": card.get("_id"), "title": card.get("title"), "listId": card.get("listId"), "sort": card.get("sort")}
         return {"error": "Unexpected response from Wekan API"}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -828,7 +935,7 @@ def search_cards(board_id: str, query: str) -> list[dict]:
                         })
         return results
     except requests.exceptions.HTTPError as e:
-        return [{"error": f"HTTP {e.response.status_code}"}]
+        return [{"error": _http_error(e)}]
     except requests.exceptions.ConnectionError as e:
         return [{"error": f"Connection failed: {e}"}]
     except Exception as e:
@@ -860,7 +967,7 @@ def get_comments(board_id: str, card_id: str) -> list[dict]:
             return [{"id": c.get("_id"), "text": c.get("comment"), "authorId": c.get("authorId")} for c in comments]
         return []
     except requests.exceptions.HTTPError as e:
-        return [{"error": f"HTTP {e.response.status_code}"}]
+        return [{"error": _http_error(e)}]
     except requests.exceptions.ConnectionError as e:
         return [{"error": f"Connection failed: {e}"}]
     except Exception as e:
@@ -884,7 +991,7 @@ def add_comment(board_id: str, card_id: str, text: str) -> dict:
             return {"id": comment.get("_id")}
         return {"error": "Unexpected response from Wekan API"}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -902,7 +1009,7 @@ def get_custom_fields(board_id: str) -> list[dict]:
             return [{"id": f.get("_id"), "name": f.get("name"), "type": f.get("type")} for f in fields]
         return []
     except requests.exceptions.HTTPError as e:
-        return [{"error": f"HTTP {e.response.status_code}"}]
+        return [{"error": _http_error(e)}]
     except requests.exceptions.ConnectionError as e:
         return [{"error": f"Connection failed: {e}"}]
     except Exception as e:
@@ -919,14 +1026,16 @@ def set_custom_field(board_id: str, list_id: str, card_id: str, field_id: str, v
     _validate_nonempty(value, "value")
     session = _build_session()
     try:
-        _http_post(
-            session,
-            f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}/customFields/{field_id}",
-            json={"_id": field_id, "value": value},
+        _card_write(
+            session, board_id, list_id, card_id, {"_id": field_id, "value": value},
+            url=f"{_card_url(board_id, list_id, card_id)}/customFields/{field_id}",
+            method="POST",
         )
         return {"fieldId": field_id, "value": value}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        if e.response is not None and e.response.status_code == 409:
+            return {"error": f"Custom field {field_id} is not on this card; add it to the card in Wekan first"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -956,7 +1065,7 @@ def get_card_color(board_id: str, list_id: str, card_id: str) -> dict:
             return {"color": card.get("color") or ""}
         return {"color": ""}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -979,16 +1088,12 @@ def set_card_color(board_id: str, list_id: str, card_id: str, color: str) -> dic
     _validate_color(color)
     session = _build_session()
     try:
-        card = _http_put(
-            session,
-            f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}",
-            json={"color": color},
-        )
+        card = _card_write(session, board_id, list_id, card_id, {"color": color})
         if isinstance(card, dict):
             return {"id": card.get("_id"), "color": card.get("color") or color}
         return {"id": card_id, "color": color}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -1008,7 +1113,7 @@ def get_card_due_date(board_id: str, list_id: str, card_id: str) -> dict:
             return {"dueAt": card.get("dueAt") or ""}
         return {"dueAt": ""}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -1031,16 +1136,12 @@ def set_card_due_date(board_id: str, list_id: str, card_id: str, due_at: str) ->
     _validate_id(card_id, "card_id")
     session = _build_session()
     try:
-        card = _http_put(
-            session,
-            f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}",
-            json={"dueAt": due_at},
-        )
+        card = _card_write(session, board_id, list_id, card_id, {"dueAt": due_at})
         if isinstance(card, dict):
-            return {"id": card.get("_id"), "dueAt": card.get("dueAt") or ""}
+            return {"id": card.get("_id"), "dueAt": card.get("dueAt", due_at) or ""}
         return {"id": card_id, "dueAt": due_at}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -1060,7 +1161,7 @@ def get_card_members(board_id: str, list_id: str, card_id: str) -> dict:
             return {"members": card.get("members") or []}
         return {"members": []}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -1082,18 +1183,20 @@ def set_card_members(board_id: str, list_id: str, card_id: str, member_ids: list
     _validate_id(card_id, "card_id")
     if not isinstance(member_ids, list):
         return {"error": "member_ids must be a list of user IDs"}
+    for uid in member_ids:
+        _validate_id(uid, "member_ids")
     session = _build_session()
     try:
-        card = _http_put(
-            session,
-            f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}",
-            json={"members": member_ids},
-        )
+        strangers = _not_board_members(session, board_id, member_ids)
+        if strangers:
+            return {"error": f"Not members of board {board_id}: {', '.join(strangers)}. "
+                              "Use get_board_users for valid IDs; nothing was changed."}
+        card = _card_write(session, board_id, list_id, card_id, {"members": member_ids})
         if isinstance(card, dict):
-            return {"id": card.get("_id"), "members": card.get("members") or []}
+            return {"id": card.get("_id"), "members": card.get("members", member_ids) or []}
         return {"id": card_id, "members": member_ids}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -1113,7 +1216,7 @@ def get_card_assignees(board_id: str, list_id: str, card_id: str) -> dict:
             return {"assignees": card.get("assignees") or []}
         return {"assignees": []}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -1140,18 +1243,20 @@ def set_card_assignees(board_id: str, list_id: str, card_id: str, assignee_ids: 
         return {"error": "assignee_ids must be a list of user IDs"}
     if len(assignee_ids) > 1:
         return {"error": "Wekan API supports maximum 1 assignee. Provided list has more than 1 ID."}
+    for uid in assignee_ids:
+        _validate_id(uid, "assignee_ids")
     session = _build_session()
     try:
-        card = _http_put(
-            session,
-            f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}",
-            json={"assignees": assignee_ids},
-        )
+        strangers = _not_board_members(session, board_id, assignee_ids)
+        if strangers:
+            return {"error": f"Not members of board {board_id}: {', '.join(strangers)}. "
+                              "Use get_board_users for valid IDs; nothing was changed."}
+        card = _card_write(session, board_id, list_id, card_id, {"assignees": assignee_ids})
         if isinstance(card, dict):
-            return {"id": card.get("_id"), "assignees": card.get("assignees") or []}
+            return {"id": card.get("_id"), "assignees": card.get("assignees", assignee_ids) or []}
         return {"id": card_id, "assignees": assignee_ids}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -1177,7 +1282,7 @@ def get_board_labels(board_id: str) -> list[dict]:
             ]
         return []
     except requests.exceptions.HTTPError as e:
-        return [{"error": f"HTTP {e.response.status_code}"}]
+        return [{"error": _http_error(e)}]
     except requests.exceptions.ConnectionError as e:
         return [{"error": f"Connection failed: {e}"}]
     except Exception as e:
@@ -1193,6 +1298,30 @@ def get_board_users(board_id: str) -> list[dict]:
     _validate_id(board_id, "board_id")
     session = _build_session()
     try:
+        # Wekan 13.x: one call with usernames, open to any board member.
+        try:
+            members = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}/members")
+        except requests.exceptions.HTTPError as e:
+            if e.response is None or e.response.status_code not in (404, 405):
+                raise
+            members = None
+        except ValueError:  # a non-JSON answer: no such route
+            members = None
+        if isinstance(members, list):
+            return [
+                {
+                    "id": m.get("userId"),
+                    "username": m.get("username") or "",
+                    "fullname": m.get("fullname") or "",
+                    "isAdmin": m.get("role") == "board-admin",
+                    "isActive": bool(m.get("isActive")),
+                    "isWorker": m.get("role") == "worker",
+                }
+                for m in members
+                if isinstance(m, dict) and m.get("userId")
+            ]
+        # Wekan 7.60: no members route. Board members, then each user (usernames need a site admin).
+        logger.warning("No /api/boards/%s/members route; reading board members one user at a time", board_id)
         board = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}")
         if not isinstance(board, dict):
             return []
@@ -1217,7 +1346,7 @@ def get_board_users(board_id: str) -> list[dict]:
             })
         return result
     except requests.exceptions.HTTPError as e:
-        return [{"error": f"HTTP {e.response.status_code}"}]
+        return [{"error": _http_error(e)}]
     except requests.exceptions.ConnectionError as e:
         return [{"error": f"Connection failed: {e}"}]
     except Exception as e:
@@ -1251,44 +1380,7 @@ def add_board_label(board_id: str, name: str, color: str) -> dict:
             return {"id": resp, "name": name, "color": color}
         return {"name": name, "color": color}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
-    except requests.exceptions.ConnectionError as e:
-        return {"error": f"Connection failed: {e}"}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-@mcp.tool()
-def edit_board_label(board_id: str, label_id: str, name: str = "", color: str = "") -> dict:
-    """Edit a label on a board.
-
-    Args:
-        board_id: The board ID
-        label_id: The label ID to edit
-        name: New label name (leave empty to keep current)
-        color: New color (leave empty to keep current)
-    """
-    _validate_id(board_id, "board_id")
-    _validate_id(label_id, "label_id")
-    if not name and not color:
-        return {"error": "At least one of name or color must be provided"}
-    if color:
-        _validate_color(color)
-    session = _build_session()
-    try:
-        board = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}")
-        if not isinstance(board, dict):
-            return {"error": "Failed to fetch board"}
-        labels = board.get("labels") or []
-        idx = next((i for i, lb in enumerate(labels) if lb.get("_id") == label_id), -1)
-        if idx < 0:
-            return {"error": f"Label {label_id} not found on board"}
-        updated = labels.copy()
-        updated[idx] = {**updated[idx], "_id": label_id, "name": name or updated[idx].get("name", ""), "color": color or updated[idx].get("color", "")}
-        _http_put(session, f"{WEKAN_URL}/api/boards/{board_id}", json={"labels": updated})
-        return {"id": label_id, "name": updated[idx]["name"], "color": updated[idx]["color"]}
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -1315,21 +1407,23 @@ def add_card_label(board_id: str, list_id: str, card_id: str, label_id: str) -> 
     _validate_id(label_id, "label_id")
     session = _build_session()
     try:
-        card = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}")
+        card = _read_card(session, board_id, list_id, card_id)
         if not isinstance(card, dict):
             return {"error": "Failed to fetch card"}
         current_ids = card.get("labelIds") or []
         if label_id in current_ids:
             return {"id": card_id, "labelIds": current_ids}
-        updated_ids = current_ids + [label_id]
-        card = _http_put(
-            session,
-            f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}",
-            json={"labelIds": updated_ids},
-        )
-        return {"id": card_id, "labelIds": card.get("labelIds", []) if isinstance(card, dict) else updated_ids}
+        sent = {}
+
+        def body(fresh):
+            ids = (fresh or {}).get("labelIds") or []
+            sent["labelIds"] = ids if label_id in ids else ids + [label_id]
+            return {"labelIds": sent["labelIds"]}
+
+        card = _card_write(session, board_id, list_id, card_id, body, card=card)
+        return {"id": card_id, "labelIds": card.get("labelIds") or sent["labelIds"] if isinstance(card, dict) else sent["labelIds"]}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -1352,21 +1446,22 @@ def remove_card_label(board_id: str, list_id: str, card_id: str, label_id: str) 
     _validate_id(label_id, "label_id")
     session = _build_session()
     try:
-        card = _http_get(session, f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}")
+        card = _read_card(session, board_id, list_id, card_id)
         if not isinstance(card, dict):
             return {"error": "Failed to fetch card"}
         current_ids = card.get("labelIds") or []
         if label_id not in current_ids:
             return {"id": card_id, "labelIds": current_ids}
-        updated_ids = [lid for lid in current_ids if lid != label_id]
-        card = _http_put(
-            session,
-            f"{WEKAN_URL}/api/boards/{board_id}/lists/{list_id}/cards/{card_id}",
-            json={"labelIds": updated_ids},
-        )
-        return {"id": card_id, "labelIds": card.get("labelIds", []) if isinstance(card, dict) else updated_ids}
+        sent = {}
+
+        def body(fresh):
+            sent["labelIds"] = [lid for lid in ((fresh or {}).get("labelIds") or []) if lid != label_id]
+            return {"labelIds": sent["labelIds"]}
+
+        card = _card_write(session, board_id, list_id, card_id, body, card=card)
+        return {"id": card_id, "labelIds": card.get("labelIds") or sent["labelIds"] if isinstance(card, dict) else sent["labelIds"]}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:
@@ -1413,7 +1508,7 @@ def update_checklist_item(board_id: str, card_id: str, checklist_id: str, item_i
             return {"id": result.get("_id"), "isFinished": is_finished, "title": title}
         return {"id": item_id, "isFinished": is_finished, "title": title}
     except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}"}
+        return {"error": _http_error(e)}
     except requests.exceptions.ConnectionError as e:
         return {"error": f"Connection failed: {e}"}
     except Exception as e:

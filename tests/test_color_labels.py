@@ -173,37 +173,6 @@ class TestAddBoardLabel(unittest.TestCase):
         self.assertIn("error", result)
 
 
-class TestEditBoardLabel(unittest.TestCase):
-    """Test edit_board_label tool."""
-
-    @patch("server._build_session")
-    def test_edits_name(self, mock_build_session):
-        mock_session = MagicMock()
-        mock_build_session.return_value = mock_session
-        mock_session.get.return_value.json.return_value = {
-            "_id": "board1",
-            "labels": [{"_id": "lb1", "name": "OldName", "color": "blue"}],
-        }
-        mock_session.get.return_value.raise_for_status = MagicMock()
-        mock_session.put.return_value.json.return_value = {"_id": "board1"}
-        mock_session.put.return_value.raise_for_status = MagicMock()
-
-        from server import edit_board_label
-        result = edit_board_label("board1", "lb1", name="NewName")
-        self.assertEqual(result["name"], "NewName")
-
-    @patch("server._build_session")
-    def test_label_not_found(self, mock_build_session):
-        mock_session = MagicMock()
-        mock_build_session.return_value = mock_session
-        mock_session.get.return_value.json.return_value = {"labels": []}
-        mock_session.get.return_value.raise_for_status = MagicMock()
-
-        from server import edit_board_label
-        result = edit_board_label("board1", "nonexistent", name="New")
-        self.assertIn("error", result)
-
-
 class TestAddCardLabel(unittest.TestCase):
     """Test add_card_label tool."""
 

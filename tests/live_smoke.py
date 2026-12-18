@@ -155,7 +155,6 @@ def write_checks(s, board, list_id):
     label = check("add_board_label", s.add_board_label, board, name, "silver")
     lid = _id(label)
     if lid:
-        check("edit_board_label", s.edit_board_label, board, lid, color="gray")
         check("add_card_label", s.add_card_label, board, list_id, cid, lid)
         check("remove_card_label", s.remove_card_label, board, list_id, cid, lid)
 
